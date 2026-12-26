@@ -1,0 +1,5 @@
+*.elf
+*.gscbin
+*.exe
+*.log
+log.txt
