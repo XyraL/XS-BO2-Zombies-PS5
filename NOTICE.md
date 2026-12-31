@@ -6,6 +6,8 @@
 | DeadOps, which that loader is based on | MIT, see [licenses/DeadOps-MIT.txt](licenses/DeadOps-MIT.txt) | [DeadOps](https://github.com/ItsJokerZz/DeadOps), Copyright (c) 2026 ItsJokerZz |
 | `menu/xyral_zm.gsc` | No licence was included with the original | Hells Vengeance v2 by AlexibuscusGaming, PS4 port by LIGERO / ByGrEk, changed by XyraLScripts |
 
+The scripts are compiled with [gsc-tool](https://github.com/xensik/gsc-tool) by xensik. The loader uses the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk).
+
 The GPL licence in this repository does not cover the menu script, which belongs to its original authors. If you
 are one of them and want something changed or removed, please open an issue.
 
