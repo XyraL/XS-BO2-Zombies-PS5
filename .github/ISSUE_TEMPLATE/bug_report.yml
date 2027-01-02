@@ -7,7 +7,7 @@ body:
     validations: { required: true }
   - type: input
     id: game
-    attributes: { label: Game title ID and version, placeholder: "PPSA34502, 01.010.000" }
+    attributes: { label: Game title ID and version, placeholder: "PPSA34502, 01.011.000" }
     validations: { required: true }
   - type: input
     id: loader

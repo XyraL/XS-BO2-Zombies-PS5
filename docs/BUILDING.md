@@ -18,7 +18,11 @@ You need Linux or WSL (Ubuntu 24.04 was used) with `clang-18` and `lld-18`.
    GSCC=/path/to/BO2-PS5-Mod-Menu/deadops-ps5/host/gscc bash build.sh
    ```
 
-This writes `xyral-bo2-zm-v0.1.elf`.
+This writes `xyral-bo2-zm-v0.2.elf`.
+
+## Testing
+
+`bash test/run.sh` runs the loader against a pretend game on your PC. Build the menu first.
 
 ## Changing the menu
 

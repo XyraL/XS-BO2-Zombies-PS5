@@ -17,6 +17,8 @@
  *    and every write is read back. Otherwise it logs the reason and stops.
  *  - Memory returned by the game is validated, and the hook is single-stepped
  *    once to prove it can run before any game code is changed.
+ *  - Game versions other than 01.010.000 get the scripts through the game's own
+ *    list of scripts instead. That changes no code. See swap.h and records.h.
  */
 
 #include <errno.h>
@@ -24,6 +26,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,15 +40,20 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
+#include "records.h"
+
+#define LOADER_VERSION  "v0.2"
 #define TITLE_ID        "PPSA34502"
 #define SCRIPT_PATH     "/data/DeadOps/t6_zm/_clientids.gsc"
 #define SCRIPT_NAME     "maps/mp/gametypes_zm/_clientids.gsc"
 #define LOG_PATH        "/data/DeadOps/log.txt"
+#define OLD_LOG_PATH    "/data/DeadOps/log-before.txt"
 #define LOCK_PATH       "/data/DeadOps/deadops-ps5.lock"
 
 /* PPSA34502 codzm.elf. DB_FindXAssetHeader is the function called as
@@ -55,12 +63,14 @@
 #define OFF_DB_FIND     0x1C5940    /* DB_FindXAssetHeader */
 #define PATCH_SIZE      20
 
-#define GSC_MAGIC_T6    0x06000A0D43534780ULL
 #define NID_GETPID      "HoLVWNanBBc"
 #define AUTHID_DEBUGGER 0x4800000000010003ULL
 
 #define WAIT_FOR_GAME_MS   (5 * 60 * 1000)
 #define LINGER_AFTER_MS    (60 * 1000)
+#define WAIT_FOR_START_MS  (12 * 1000)  /* leave the game alone while it starts */
+#define WAIT_LAUNCHER_MS   (25 * 1000)
+#define WAIT_FOR_TEXT_MS   (30 * 1000)
 #define MAX_SEEN           64
 
 static const uint8_t k_prologue[PATCH_SIZE] = {
@@ -86,19 +96,33 @@ int sceKernelSendNotificationRequest(int device, const void *req, size_t size, i
 
 /* ---- logging ------------------------------------------------------------- */
 
+static long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
 static void logmsg(const char *fmt, ...)
 {
+    static long first;
     char line[512];
+    if (first == 0)
+        first = now_ms();
+    const long ms = now_ms() - first;
+    const int at = snprintf(line, sizeof(line), "%ld.%ld  ", ms / 1000, ms % 1000 / 100);
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    int n = vsnprintf(line + at, sizeof(line) - 1 - (size_t)at, fmt, ap);
     va_end(ap);
     if (n < 0) return;
+    n += at;
     if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
     line[n++] = '\n';
     int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
         (void)write(fd, line, (size_t)n);
+        fsync(fd);      /* so that it is still there if the PS5 goes down */
         close(fd);
     }
 }
@@ -118,13 +142,6 @@ static void notify(const char *fmt, ...)
     snprintf(req.message, sizeof(req.message), "[DeadOps] %s", msg);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
     logmsg("%s", msg);
-}
-
-static long now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
 }
 
 /* ---- process privileges ---------------------------------------------------- */
@@ -259,6 +276,27 @@ static bool load_script(void)
         logmsg("%s is not a compiled script, using the built-in menu", SCRIPT_PATH);
     }
     return true;
+}
+
+/* For swap.h. */
+#define SCRIPT_COUNT 1
+
+static const char *script_name(size_t i)
+{
+    (void)i;
+    return SCRIPT_NAME;
+}
+
+static const uint8_t *script_start(size_t i)
+{
+    (void)i;
+    return g_script;
+}
+
+static size_t script_len(size_t i)
+{
+    (void)i;
+    return g_script_len;
 }
 
 /* ---- game memory ----------------------------------------------------------- */
@@ -401,7 +439,12 @@ static bool hook_can_run(pid_t pid, intptr_t hook)
     return ok;
 }
 
-typedef enum { PATCH_DONE, PATCH_UNTOUCHED, PATCH_UNSURE } patch_result;
+typedef enum {
+    PATCH_DONE,
+    PATCH_UNTOUCHED,    /* the game is as it was */
+    PATCH_UNSURE,       /* and nobody knows how the game is now */
+    PATCH_ALREADY,      /* an earlier loader did it */
+} patch_result;
 
 typedef bool (*code_read)(pid_t pid, intptr_t addr, void *out, size_t len);
 typedef bool (*code_write)(pid_t pid, intptr_t addr, const void *bytes, size_t len);
@@ -469,52 +512,38 @@ static patch_result patch_code_opened(pid_t pid, intptr_t target, const uint8_t 
     return result;
 }
 
-static bool is_zombies(pid_t pid, intptr_t *base_out, bool explain)
+#include "swap.h"
+
+typedef enum { VERSION_UNREADABLE, VERSION_KNOWN, VERSION_OTHER } game_version;
+
+/* The string is at this address only in 01.010.000, in the program for this mode. */
+static game_version read_version(pid_t pid, intptr_t base)
 {
-    intptr_t base = kernel_dynlib_mapbase_addr(pid, 0);
-    if (!base) {
-        if (explain) logmsg("pid %d: no executable base yet", pid);
-        return false;
-    }
     char probe[16] = {0};
-    if (!game_read(pid, base + OFF_DETECT, probe, sizeof(probe))) {
-        if (explain) logmsg("pid %d: base 0x%lx, detect string unreadable", pid, (long)base);
-        return false;
-    }
-    if (memcmp(probe, "ui_multiplayer", 15) != 0) {
-        if (explain) {
-            char shown[16];
-            for (int i = 0; i < 15; i++)
-                shown[i] = probe[i] >= 0x20 && probe[i] < 0x7f ? probe[i] : '.';
-            shown[15] = '\0';
-            logmsg("pid %d: base 0x%lx, not the zombies build (found \"%s\")", pid, (long)base, shown);
-        }
-        return false;
-    }
-    *base_out = base;
-    return true;
+    if (!game_read(pid, base + OFF_DETECT, probe, sizeof(probe)))
+        return VERSION_UNREADABLE;
+    return memcmp(probe, "ui_multiplayer", 15) == 0 ? VERSION_KNOWN : VERSION_OTHER;
 }
 
-static bool patch_game(pid_t pid, intptr_t base)
+/* For 01.010.000. Hooks the function that the game gets its scripts from. */
+static patch_result patch_game(pid_t pid, intptr_t base)
 {
     const intptr_t target = base + OFF_DB_FIND;
 
     uint8_t current[PATCH_SIZE];
     if (!game_read(pid, target, current, sizeof(current))) {
-        notify("Game code is protected and can't be read: not patching");
-        return false;
+        logmsg("game code is protected and can't be read");
+        return PATCH_UNTOUCHED;
     }
     if (current[0] == 0x48 && current[1] == 0xB8 && current[10] == 0xFF && current[11] == 0xE0) {
         notify("Already hooked: restart Zombies before loading again");
-        return false;
+        return PATCH_ALREADY;
     }
     if (memcmp(current, k_prologue, PATCH_SIZE) != 0) {
         logmsg("found %02x %02x %02x %02x %02x %02x %02x %02x", current[0], current[1], current[2],
                current[3], current[4], current[5], current[6], current[7]);
-        notify("%s", current[0] | current[1] | current[2] | current[3]
-                         ? "Unknown game version: not patching"
-                         : "Game code reads as empty (protected): not patching");
-        return false;
+        logmsg("the game code is not the one we know");
+        return PATCH_UNTOUCHED;
     }
     logmsg("pid %d: game code is readable and matches 01.010.000", pid);
 
@@ -532,27 +561,28 @@ static bool patch_game(pid_t pid, intptr_t base)
     if (!code || !data) {
         free(code);
         free(data);
-        return false;
+        return PATCH_UNTOUCHED;
     }
 
     if (sys_ptrace(PT_ATTACH, pid, 0, 0) != 0 || wait_stopped(pid, 2000) != 0) {
-        notify("Could not attach to BO2 (pid %d, errno %d)", pid, errno);
+        logmsg("could not attach to BO2 (pid %d, errno %d)", pid, errno);
+        sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0);
         free(code);
         free(data);
-        return false;
+        return PATCH_UNTOUCHED;
     }
 
-    bool ok = false;
+    patch_result result = PATCH_UNTOUCHED;
     bool attached = true;
     long data_mem = -1, code_mem = -1;
     if (!remote_calls_work(pid)) {
-        notify("The game did not answer remote calls");
+        logmsg("the game did not answer remote calls");
         goto detach;
     }
     data_mem = alloc_in_game(pid, data_map, "script memory");
     code_mem = data_mem > 0 ? alloc_in_game(pid, code_map, "hook memory") : -1;
     if (data_mem <= 0 || code_mem <= 0) {
-        notify("The game would not give us memory");
+        logmsg("the game would not give us memory");
         goto detach;
     }
 
@@ -574,15 +604,15 @@ static bool patch_game(pid_t pid, intptr_t base)
 
     if (!fill_own_memory(pid, data_mem, data, data_len, "script") ||
         !fill_own_memory(pid, code_mem, code, code_len, "hook")) {
-        notify("Could not write hook into BO2");
+        logmsg("could not write hook into BO2");
         goto detach;
     }
     if (kernel_mprotect(pid, code_mem, code_map, PROT_READ | PROT_EXEC) != 0) {
-        notify("Could not make hook memory executable");
+        logmsg("could not make hook memory executable");
         goto detach;
     }
     if (!hook_can_run(pid, code_mem)) {
-        notify("The PS5 won't run our hook: game not changed");
+        logmsg("the PS5 won't run our hook: game not changed");
         goto detach;
     }
 
@@ -597,7 +627,7 @@ static bool patch_game(pid_t pid, intptr_t base)
     patch[10] = 0xFF;
     patch[11] = 0xE0;
 
-    patch_result result = patch_code(pid, target, patch, debug_read, debug_write, "debugger");
+    result = patch_code(pid, target, patch, debug_read, debug_write, "debugger");
     if (result == PATCH_UNTOUCHED)
         result = patch_code_opened(pid, target, patch, debug_read, debug_write, "debugger, opened");
     if (result == PATCH_UNTOUCHED) {
@@ -605,7 +635,7 @@ static bool patch_game(pid_t pid, intptr_t base)
         sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0);
         attached = false;
         if (kill(pid, SIGSTOP) != 0) {
-            notify("Could not pause BO2 (errno %d): game not changed", errno);
+            logmsg("could not pause BO2 (errno %d)", errno);
             goto detach;
         }
         usleep(100000);
@@ -614,27 +644,45 @@ static bool patch_game(pid_t pid, intptr_t base)
             result = patch_code_opened(pid, target, patch, game_read, game_write, "paused, opened");
         kill(pid, SIGCONT);
     }
-    if (result != PATCH_DONE) {
-        notify("Game code can't be changed (original %s)",
-               result == PATCH_UNTOUCHED ? "still in place" : "NOT confirmed, close the game");
+    if (result != PATCH_DONE)
         goto detach;
-    }
 
     logmsg("pid %d: hook code 0x%lx, script %zu bytes at 0x%lx, DB_FindXAssetHeader 0x%lx",
            pid, code_mem, g_script_len, (long)buf_ptr, (long)target);
-    ok = true;
 
 detach:
     if (attached)
         sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0);
     free(code);
     free(data);
-    return ok;
+    return result;
 }
 
 /* ---- process scan ----------------------------------------------------------- */
 
-static int list_pids(pid_t *out, int max)
+typedef enum { PROC_OTHER, PROC_LAUNCHER, PROC_UNNAMED, PROC_OURS } proc_kind;
+
+typedef struct {
+    pid_t     pid;
+    proc_kind kind;
+} proc_t;
+
+/* The launcher and both modes have the same title ID, but are separate programs. */
+static proc_kind kind_of(const struct kinfo_proc *info)
+{
+    const char *names[] = { info->ki_comm, info->ki_tdname };
+    for (int i = 0; i < 2; i++) {
+        if (strncmp(names[i], "codzm", 5) == 0)
+            return PROC_OURS;
+        if (strncmp(names[i], "codmp", 5) == 0)
+            return PROC_OTHER;
+        if (strncmp(names[i], "eboot", 5) == 0)
+            return PROC_LAUNCHER;
+    }
+    return PROC_UNNAMED;
+}
+
+static int list_processes(proc_t *out, int max)
 {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t size = 0;
@@ -646,14 +694,17 @@ static int list_pids(pid_t *out, int max)
         return 0;
     }
     int count = 0;
-    for (uint8_t *p = buf; p + 0x4C <= buf + size && count < max;) {
-        int len = *(int *)p;              /* kinfo_proc.ki_structsize */
-        if (len < 0x4C || p + len > buf + size)
+    for (size_t at = 0; at + 0x4C <= size && count < max;) {
+        struct kinfo_proc info;
+        memset(&info, 0, sizeof(info));
+        int len;
+        memcpy(&len, buf + at, sizeof(len));    /* ki_structsize */
+        if (len < 0x4C || (size_t)len > size - at)
             break;
-        pid_t pid = *(pid_t *)(p + 0x48); /* kinfo_proc.ki_pid */
-        if (pid > 1)
-            out[count++] = pid;
-        p += len;
+        memcpy(&info, buf + at, (size_t)len < sizeof(info) ? (size_t)len : sizeof(info));
+        if (info.ki_pid > 1)
+            out[count++] = (proc_t){ info.ki_pid, kind_of(&info) };
+        at += (size_t)len;
     }
     free(buf);
     return count;
@@ -687,76 +738,145 @@ static bool acquire_lock(void)
     return true;
 }
 
+/* ---- the game ---------------------------------------------------------------- */
+
+static pid_t g_handled[MAX_SEEN];
+static int g_handled_count;
+
+static bool is_handled(pid_t pid)
+{
+    for (int i = 0; i < g_handled_count; i++)
+        if (g_handled[i] == pid)
+            return true;
+    return false;
+}
+
+static void set_handled(pid_t pid)
+{
+    g_handled[g_handled_count++ % MAX_SEEN] = pid;
+    if (g_handled_count > MAX_SEEN)
+        g_handled_count = MAX_SEEN;
+}
+
+static void tell_result(patch_result result)
+{
+    if (result == PATCH_DONE)
+        notify("XyraLScripts loaded. In a match, hold L2 and press R3.");
+    else if (result == PATCH_UNTOUCHED)
+        notify("The menu could not be loaded. The game was not changed. See " LOG_PATH);
+    else if (result == PATCH_UNSURE)
+        notify("The game could not be changed and may be damaged now. Close it.");
+}
+
+/* Returns true when this process is done with, loaded or not. */
+static bool load_menu(const proc_t *game, long *start)
+{
+    static pid_t seen, asked, told;
+    static long since;
+    if (seen != game->pid) {
+        seen = game->pid;
+        since = now_ms();
+        logmsg("pid %d: %s has started, waiting", game->pid, game->kind == PROC_OURS ? "the game" :
+               game->kind == PROC_LAUNCHER ? "the launcher" : "a program without a name");
+    }
+    if (now_ms() - since < (game->kind == PROC_LAUNCHER ? WAIT_LAUNCHER_MS : WAIT_FOR_START_MS))
+        return false;
+    if (swap.pid != game->pid) {
+        if (game->kind == PROC_LAUNCHER && told == game->pid)
+            return false;
+        if (told != game->pid && asked != game->pid) {
+            asked = game->pid;
+            logmsg("pid %d: reading its version", game->pid);
+        }
+        const intptr_t base = kernel_dynlib_mapbase_addr(game->pid, 0);
+        if (!base)
+            return false;
+        const game_version version = read_version(game->pid, base);
+        if (version == VERSION_UNREADABLE && now_ms() - since < WAIT_FOR_TEXT_MS)
+            return false;
+        if (told != game->pid) {
+            told = game->pid;
+            logmsg("pid %d: %s", game->pid, version == VERSION_KNOWN ? "01.010.000" : version == VERSION_OTHER ?
+                   "not 01.010.000, or not this mode" : "can't read the game's text");
+        }
+        if (version == VERSION_KNOWN) {
+            const patch_result result = patch_game(game->pid, base);
+            if (result != PATCH_UNTOUCHED) {
+                tell_result(result);
+                return true;
+            }
+        }
+        if (game->kind == PROC_LAUNCHER && version != VERSION_KNOWN)
+            return false;
+        swap_start(game->pid, base);
+        *start = now_ms();
+        notify("Zombies found. Wait for the next message before you start a match.");
+    }
+    switch (swap_step()) {
+    case SWAP_LOADED: tell_result(PATCH_DONE);      return true;
+    case SWAP_FAILED: tell_result(PATCH_UNTOUCHED); return true;
+    case SWAP_UNSURE: tell_result(PATCH_UNSURE);    return true;
+    default:          return false;
+    }
+}
+
 int main(void)
 {
     escalate_self();
     mkdir("/data/DeadOps", 0777);
-    unlink(LOG_PATH);
+    rename(LOG_PATH, OLD_LOG_PATH);
 
     if (!acquire_lock()) {
         notify("Already running");
         return 0;
     }
-    logmsg("DeadOps-PS5 started (pid %d)", getpid());
+    logmsg("XyraLScripts BO2 Zombies loader " LOADER_VERSION " started (pid %d, firmware 0x%x)", getpid(), kernel_get_fw_version());
 
     if (!load_script()) {
         unlink(LOCK_PATH);
         return 1;
     }
-    notify("XyraLScripts BO2 v0.1 ready (%zu bytes). Start Zombies now.", g_script_len);
+    notify("XyraLScripts BO2 " LOADER_VERSION " ready (%zu bytes). Start Zombies now.", g_script_len);
 
-    pid_t patched[MAX_SEEN];
-    int patched_count = 0;
-    pid_t explained[MAX_SEEN];
-    int explained_count = 0;
     long start = now_ms();
     long last_seen = 0;
+    bool is_loaded = false;
 
     for (;;) {
-        pid_t pids[1024];
-        int n = list_pids(pids, 1024);
-        bool title_running = false;
-
+        static proc_t list[1024];
+        const int n = list_processes(list, 1024);
+        const proc_t *game = NULL;
+        bool is_running = false, has_ours = false;
         for (int i = 0; i < n; i++) {
-            if (!is_title(pids[i]))
+            if (!is_title(list[i].pid))
                 continue;
-            title_running = true;
-
-            bool done = false;
-            for (int k = 0; k < patched_count; k++)
-                done |= patched[k] == pids[i];
-            if (done)
-                continue;
-
-            bool explain = true;
-            for (int k = 0; k < explained_count; k++)
-                explain &= explained[k] != pids[i];
-            if (explain && explained_count < MAX_SEEN)
-                explained[explained_count++] = pids[i];
-
-            intptr_t base;
-            if (!is_zombies(pids[i], &base, explain))
-                continue;
-
-            if (patch_game(pids[i], base)) {
-                notify("XyraLScripts loaded. In a match, hold L2 and press R3.");
-                if (patched_count < MAX_SEEN)
-                    patched[patched_count++] = pids[i];
-            } else if (patched_count < MAX_SEEN) {
-                patched[patched_count++] = pids[i];   /* don't retry a failure forever */
-            }
+            is_running = true;
+            has_ours |= list[i].pid == swap.pid;
+            if (list[i].kind != PROC_OTHER && !is_handled(list[i].pid) && (!game || list[i].kind > game->kind))
+                game = &list[i];
+        }
+        if (game && load_menu(game, &start)) {
+            set_handled(game->pid);
+            is_loaded = true;
         }
 
-        long now = now_ms();
-        if (title_running)
+        const long now = now_ms();
+        if (is_running)
             last_seen = now;
-        if (patched_count == 0 && now - start > WAIT_FOR_GAME_MS) {
-            notify("Timed out waiting for BO2 Zombies");
+        if (!is_loaded && now - start > WAIT_FOR_GAME_MS) {
+            if (swap.pid != 0)
+                log_missing();
+            notify(swap.pid != 0 ? "The menu's scripts are not in this game version. Please send us "
+                                   LOG_PATH : "Timed out waiting for BO2 Zombies");
             break;
         }
-        if (patched_count > 0 && !title_running && now - last_seen > LINGER_AFTER_MS)
+        if (is_loaded && !is_running && now - last_seen > LINGER_AFTER_MS)
             break;
-        usleep(500000);
+        for (int i = 0, parts = has_ours && is_busy() ? 2 : 1; i < parts; i++) {
+            if (has_ours)
+                swap_watch();
+            usleep((useconds_t)(500000 / parts));
+        }
     }
 
     unlink(LOCK_PATH);

@@ -11,6 +11,10 @@ The scripts are compiled with [gsc-tool](https://github.com/xensik/gsc-tool) by 
 The GPL licence in this repository does not cover the menu script, which belongs to its original authors. If you
 are one of them and want something changed or removed, please open an issue.
 
+The way the menu gets into game version 1.11, by changing the game's own list of scripts, was first shown by
+SPOMEN (aban-waleed), and on PS5 by Jiggy Menu PS5 and stilton2's custom maps. The code for it here
+(`src/swap.h`, `src/records.h`) is our own.
+
 Changes to the loader are listed at the top of `src/main.c`. Changes to the menu script are marked `[XYRAL]`.
 
 Black Ops II game files are not part of this project.
